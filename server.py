@@ -11,7 +11,7 @@ import platform
 import sys
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 from uuid import uuid4
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -33,6 +33,7 @@ LOGIN_FLAG = SERVICE_DIR / "logged-in"
 SHOW_BROWSER = os.environ.get("GEMINI_SHOW_BROWSER", "0") == "1"
 CHAT_MODEL = "00bx-gemini-chat"
 TOOLS_MODEL = "00bx-gemini-web"
+MAX_PROMPT_CHARS = 24000
 
 # Global state
 context: BrowserContext = None
@@ -118,13 +119,17 @@ async def check_logged_in(page: Page) -> bool:
         if url.scheme != "https" or url.hostname != "gemini.google.com":
             return False
 
-        # Guest mode also has an editor; require the signed-in account control.
-        account_control = page.locator(
-            'a[href^="https://accounts.google.com/SignOutOptions"]:visible'
-        ).first
+        # Guest mode also has an editor; require a signed-in account control.
+        account_selectors = (
+            'a[href^="https://accounts.google.com/SignOutOptions"]:visible,'
+            '[aria-label*="Google Account" i]:visible,'
+            '[data-test-id="account-chip"]:visible,'
+            'button[aria-label*="account" i]:visible'
+        )
+        signed_in = await page.locator(account_selectors).count() > 0
         editor = page.locator('rich-textarea .ql-editor').first
         return (
-            await account_control.is_visible()
+            signed_in
             and await editor.is_visible()
             and await editor.get_attribute("contenteditable") == "true"
         )
@@ -474,7 +479,6 @@ async def read_response_snapshot(page: Page) -> Dict[str, Any]:
             html: reply.innerHTML,
             text: reply.innerText || reply.textContent || '',
             finished: reply.getAttribute('aria-busy') === 'false'
-                && hasAction('thumb_up') && hasAction('copy')
         };
     }''')
 
@@ -566,14 +570,20 @@ async def send_monitored_prompt(page: Page, text: str, timeout: Optional[int] = 
             icons: [...button.querySelectorAll('[data-mat-icon-name]')].map(icon => icon.getAttribute('data-mat-icon-name'))}))
     })''')
     print(f"🔎 Send stage:{send_stage} | UI:{json.dumps(last_ui_probe, ensure_ascii=False)}")
-    send_button = await page.wait_for_selector(
-        'button[aria-label="Send message"], button[aria-label="傳送訊息"], button[aria-label="发送消息"]',
-        timeout=3000,
-    )
+    try:
+        send_button = await page.wait_for_selector(
+            'button[aria-label="Send message"], button[aria-label="傳送訊息"], button[aria-label="发送消息"]',
+            timeout=3000,
+        )
+    except Exception:
+        send_button = None
     send_stage = "submit"
     request_guard.reserve()
     print(f"📊 Model requests:{request_guard.count} | limit:{request_guard.limit}")
-    await send_button.click()
+    if send_button is not None:
+        await send_button.click()
+    else:
+        await page.keyboard.press('Enter')
     
     await asyncio.sleep(1)
     
@@ -644,6 +654,12 @@ async def guarded_chat_completions(request: ChatRequest, http_request: Request =
         elif session.marker != await page_marker(session.page):
             session.sync.invalidate()
         conversation, plan, catalog = prepare_prompt(request, session, chat_only, active_tools)
+        original_chars = len(conversation)
+        if original_chars > MAX_PROMPT_CHARS:
+            head = conversation[:8000]
+            tail = conversation[-(MAX_PROMPT_CHARS - 8000):]
+            conversation = head + "\n\n[... middle omitted for browser performance ...]\n\n" + tail
+            print(f"✂️ Prompt truncated {original_chars} -> {len(conversation)} chars", flush=True)
         if not conversation.strip():
             raise HTTPException(400, "No conversation content to forward")
         if plan.rebuild:
