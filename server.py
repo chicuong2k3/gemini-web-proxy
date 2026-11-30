@@ -6,6 +6,7 @@ import json
 import asyncio
 import time
 import re
+import platform
 from pathlib import Path
 from playwright.async_api import async_playwright, BrowserContext, Page
 from markdownify import markdownify as md
@@ -24,6 +25,7 @@ is_ready = False
 session_pages: Dict[str, Page] = {}
 page_locks: Dict[str, asyncio.Lock] = {}
 session_msg_count: Dict[str, int] = {}  # Track message count per session
+MAX_PROMPT_CHARS = 24000
 
 
 class Message(BaseModel):
@@ -101,7 +103,6 @@ async def init_browser():
     context = await playwright_instance.chromium.launch_persistent_context(
         user_data_dir=str(PROFILE_DIR),
         headless=False,
-        channel="chrome",
         args=[
             "--disable-blink-features=AutomationControlled",
             "--disable-extensions",
@@ -150,8 +151,7 @@ async def get_or_create_session_page(session_id: str, start_new_chat: bool = Fal
         print(f"  → New session: {session_id}")
         
         page = await context.new_page()
-        await page.goto('https://gemini.google.com/app')
-        await asyncio.sleep(2)
+        await page.goto('https://gemini.google.com/app', wait_until='domcontentloaded')
         
         await page.wait_for_selector('rich-textarea', timeout=15000)
         
@@ -386,6 +386,7 @@ def format_conversation(messages: List[Message], tools: Optional[List[Tool]] = N
 async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -> str:
     if timeout is None:
         timeout = 300  # 5 minute default
+    t0 = time.time()
     
     await page.wait_for_selector('rich-textarea', timeout=10000)
     input_div = await page.wait_for_selector('rich-textarea .ql-editor', timeout=10000)
@@ -393,21 +394,19 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
     # Count existing responses BEFORE sending
     existing_responses = await page.query_selector_all('div[id^="model-response-message-content"]')
     response_count_before = len(existing_responses)
+    print(f"  📏 [timing] prompt chars={len(text)}, existing responses={response_count_before}", flush=True)
     
     await input_div.click()
-    await asyncio.sleep(0.1)
-    await page.keyboard.press('Meta+A')
+    await asyncio.sleep(0.05)
+    select_all = 'Meta+A' if platform.system() == 'Darwin' else 'Control+A'
+    await page.keyboard.press(select_all)
     await page.keyboard.press('Backspace')
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.05)
     
-    await page.evaluate('''(text) => {
-        const editor = document.querySelector('rich-textarea .ql-editor');
-        if (editor) {
-            editor.focus();
-            document.execCommand('insertText', false, text);
-        }
-    }''', text)
-    await asyncio.sleep(0.3)
+    # CDP insertText - avoids execCommand('insertText') which burns CPU/RAM on large prompts
+    await input_div.click()
+    await page.keyboard.insert_text(text)
+    await asyncio.sleep(0.1)
     
     try:
         send_button = await page.wait_for_selector('button[aria-label="Send message"]', timeout=3000)
@@ -415,7 +414,10 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
     except:
         await page.keyboard.press('Enter')
     
-    await asyncio.sleep(1)
+    print(f"  ⏱ [timing] prompt sent after {time.time()-t0:.1f}s", flush=True)
+    first_response_at = None
+    last_progress = time.time()
+    await asyncio.sleep(0.2)
     
     response_text = None
     start_time = time.time()
@@ -428,6 +430,9 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
             
             # Only process if we have a NEW response
             if len(response_divs) > response_count_before:
+                if first_response_at is None:
+                    first_response_at = time.time()
+                    print(f"  ⏱ [timing] first response after {first_response_at-t0:.1f}s", flush=True)
                 # Get the newest response (last one)
                 last_response = response_divs[-1]
                 current_text = await last_response.evaluate('(el) => el.innerHTML')
@@ -443,8 +448,12 @@ async def send_to_gemini(page: Page, text: str, timeout: Optional[int] = None) -
                         stable_count = 0
         except:
             pass
-        await asyncio.sleep(0.3)
+        if time.time() - last_progress > 15:
+            last_progress = time.time()
+            print(f"  ⏱ [timing] still waiting {time.time()-t0:.1f}s, responses={len(response_divs) if 'response_divs' in locals() else 'n/a'}", flush=True)
+        await asyncio.sleep(0.15)
     
+    print(f"  ⏱ [timing] stable response after {time.time()-t0:.1f}s", flush=True)
     if not response_text:
         raise Exception(f"Timeout after {timeout}s")
     
@@ -672,7 +681,13 @@ async def chat_completions(request: ChatRequest):
     
     async with page_locks[session_id]:
         conversation = format_conversation(request.messages, request.tools)
-        print(f"\n📥 [{time.strftime('%H:%M:%S')}] Session:{session_id} | msgs:{current_msg_count} | {conversation[:60]}...")
+        original_chars = len(conversation)
+        if original_chars > MAX_PROMPT_CHARS:
+            head = conversation[:8000]
+            tail = conversation[-(MAX_PROMPT_CHARS - 8000):]
+            conversation = head + "\n\n[... middle omitted for browser performance ...]\n\n" + tail
+            print(f"  ✂️ [timing] prompt truncated {original_chars} -> {len(conversation)} chars", flush=True)
+        print(f"\n📥 [{time.strftime('%H:%M:%S')}] Session:{session_id} | msgs:{current_msg_count} | chars:{len(conversation)} | {conversation[:60]}...", flush=True)
         
         try:
             response = await send_to_gemini(page, conversation, request.timeout)
