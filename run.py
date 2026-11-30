@@ -7,7 +7,7 @@ if __name__ == "__main__":
             stream.reconfigure(encoding="utf-8", errors="replace")
     uvicorn.run(
         "server:app",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=8080,
         log_level="info"
     )
