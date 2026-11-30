@@ -844,6 +844,14 @@ async def guarded_chat_completions(request: ChatRequest, http_request: Request =
                 reason = "response_timeout_possible_usage_limit" if isinstance(e, TimeoutError) else "bridge_" + type(e).__name__
                 request_guard.stop(reason)
             print(f"❌ Gemini request failed: {type(e).__name__}")
+            session.sync.invalidate()
+            session.marker = None
+            if session.page is not None and not session.page.is_closed():
+                try:
+                    await session.page.close()
+                except Exception:
+                    pass
+            session.page = None
             raise HTTPException(502, "Gemini request failed; the context will be rebuilt on the next request")
 
 
